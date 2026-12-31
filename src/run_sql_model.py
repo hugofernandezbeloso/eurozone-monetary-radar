@@ -1,14 +1,13 @@
 """
-Fase 2: Ejecución del modelado macro en SQL, auditoría de calidad y exportación.
-
-Aplica sql/queries.sql sobre data/radar.db, valida de forma reutilizable que
-no existen duplicados ni saltos de calendario antes de confiar en LAG(), audita
-nulos, coherencia de métricas y reglas de negocio, y exporta CSV limpios en
-UTF-8 (punto decimal '.') a data/processed/ listos para Power BI y análisis.
+Fases 2 y 3: Ejecución del modelado macro en SQL, cruce con señales del BCE,
+auditoría de calidad (incluyendo check obligatorio de 0 duplicados) y
+exportación de CSV limpios en UTF-8 (sin BOM, punto decimal '.') a
+data/processed/ listos para Power BI y análisis econométrico (Fase 4).
 """
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from pathlib import Path
@@ -22,6 +21,8 @@ PROCESSED_DIR = ROOT_DIR / "data" / "processed"
 
 MONTHLY_CSV = PROCESSED_DIR / "macro_monthly.csv"
 ANNUAL_CSV = PROCESSED_DIR / "macro_annual.csv"
+SIGNALS_CSV = PROCESSED_DIR / "ecb_statements_signals.csv"
+MONTHLY_SIGNALS_CSV = PROCESSED_DIR / "macro_monthly_signals.csv"
 
 
 def check_calendar_continuity_before_lags(conn: sqlite3.Connection) -> dict[str, object]:
@@ -97,7 +98,7 @@ def check_calendar_continuity_before_lags(conn: sqlite3.Connection) -> dict[str,
 
 
 def apply_sql_views(conn: sqlite3.Connection) -> None:
-    """Ejecuta sql/queries.sql para recrear las vistas v_macro_monthly y v_macro_annual."""
+    """Ejecuta sql/queries.sql para recrear las vistas v_macro_monthly, v_macro_annual y v_macro_monthly_signals."""
     if not SQL_PATH.exists():
         raise FileNotFoundError(f"No se encontró el script SQL: {SQL_PATH}")
     sql_text = SQL_PATH.read_text(encoding="utf-8")
@@ -291,6 +292,221 @@ def audit_annual_view(conn: sqlite3.Connection, df_monthly: pd.DataFrame) -> pd.
     return df_ann
 
 
+def _expected_tone_label(score: float) -> str:
+    if score >= 1.25:
+        return "Muy Hawkish"
+    if score >= 0.50:
+        return "Hawkish"
+    if score >= -0.25:
+        return "Neutral"
+    if score >= -1.00:
+        return "Dovish"
+    return "Muy Dovish"
+
+
+def _flatten_json_list(raw_json: str) -> str:
+    """Convierte un JSON array de textos en una cadena legible separada por ' | ' para Power BI."""
+    items = json.loads(raw_json)
+    if not isinstance(items, list):
+        raise ValueError(f"Se esperaba una lista JSON válida y se recibió: {type(items).__name__}")
+    return " | ".join(str(x).strip() for x in items)
+
+
+def audit_signals_and_joined_view(
+    conn: sqlite3.Connection, df_monthly: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    """
+    Audita la tabla ecb_statements_signals y el cruce LEFT JOIN en
+    v_macro_monthly_signals con check obligatorio de 0 duplicados por year_month.
+    """
+    table_exists = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ecb_statements_signals'"
+    ).fetchone()[0]
+    if not table_exists:
+        print("\n=== 5. AUDITORÍA DE SEÑALES BCE (FASE 3) ===")
+        print("  [INFO] Tabla ecb_statements_signals aún no creada; se omite exportación de señales.")
+        return None
+
+    # 1. Check obligatorio de 0 duplicados en ecb_statements_signals ANTES del cruce
+    sig_stats = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_rows,
+            COUNT(DISTINCT meeting_date) AS distinct_dates,
+            COUNT(DISTINCT year_month) AS distinct_ym,
+            MIN(meeting_date) AS min_dt,
+            MAX(meeting_date) AS max_dt
+        FROM ecb_statements_signals
+        """
+    ).fetchone()
+    total_sig, distinct_dates, distinct_ym, min_dt, max_dt = sig_stats
+    if total_sig == 0:
+        print("\n=== 5. AUDITORÍA DE SEÑALES BCE (FASE 3) ===")
+        print("  [INFO] Tabla ecb_statements_signals vacía (0 filas); se omite exportación de señales.")
+        return None
+
+    dup_dates = total_sig - distinct_dates
+    dup_ym = total_sig - distinct_ym
+    if dup_dates != 0 or dup_ym != 0:
+        dup_months = conn.execute(
+            """
+            SELECT year_month, COUNT(*)
+            FROM ecb_statements_signals
+            GROUP BY year_month
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        raise ValueError(
+            f"Check de 0 duplicados FALLIDO en ecb_statements_signals: "
+            f"dup_dates={dup_dates}, dup_ym={dup_ym}, meses repetidos={dup_months}."
+        )
+
+    # 2. Lectura de tabla completa de señales y validación de reglas de negocio
+    df_sig_raw = pd.read_sql_query(
+        "SELECT * FROM ecb_statements_signals ORDER BY meeting_date", conn
+    )
+    required_non_null = [
+        "meeting_date",
+        "year_month",
+        "title",
+        "url",
+        "word_count",
+        "tone_score",
+        "tone_label",
+        "inflation_risk",
+        "growth_risk",
+        "credit_financing_tone",
+        "key_drivers_json",
+        "evidence_quotes_json",
+        "executive_summary_es",
+        "quotes_total",
+        "quotes_verified",
+        "quotes_verified_pct",
+        "model_name",
+        "processed_at",
+    ]
+    for col in required_non_null:
+        n_null = int(df_sig_raw[col].isna().sum())
+        if n_null != 0:
+            raise ValueError(f"Nulos inesperados en ecb_statements_signals.{col}: {n_null}")
+
+    # Coherencia de saltos 0.25 y mapeo exacto tone_score <-> tone_label
+    for _, row in df_sig_raw.iterrows():
+        score = float(row["tone_score"])
+        if not (-2.0 <= score <= 2.0) or abs(score * 4 - round(score * 4)) > 1e-9:
+            raise ValueError(f"tone_score inválido en {row['meeting_date']}: {score}")
+        exp_lbl = _expected_tone_label(score)
+        if row["tone_label"] != exp_lbl:
+            raise ValueError(
+                f"Incoherencia tone_score/tone_label en {row['meeting_date']}: "
+                f"{score:+.2f} vs {row['tone_label']!r} (esperado {exp_lbl!r})"
+            )
+
+    # Preparar versión limpia para Power BI (listas JSON convertidas a texto legible con ' | ')
+    df_sig_export = pd.DataFrame(
+        {
+            "meeting_date": df_sig_raw["meeting_date"],
+            "year_month": df_sig_raw["year_month"],
+            "title": df_sig_raw["title"],
+            "url": df_sig_raw["url"],
+            "word_count": df_sig_raw["word_count"],
+            "tone_score": df_sig_raw["tone_score"],
+            "tone_label": df_sig_raw["tone_label"],
+            "inflation_risk": df_sig_raw["inflation_risk"],
+            "growth_risk": df_sig_raw["growth_risk"],
+            "credit_financing_tone": df_sig_raw["credit_financing_tone"],
+            "key_drivers": df_sig_raw["key_drivers_json"].map(_flatten_json_list),
+            "evidence_quotes": df_sig_raw["evidence_quotes_json"].map(_flatten_json_list),
+            "executive_summary_es": df_sig_raw["executive_summary_es"],
+            "quotes_total": df_sig_raw["quotes_total"],
+            "quotes_verified": df_sig_raw["quotes_verified"],
+            "quotes_verified_pct": df_sig_raw["quotes_verified_pct"],
+            "model_name": df_sig_raw["model_name"],
+            "prompt_tokens": df_sig_raw["prompt_tokens"],
+            "thoughts_tokens": df_sig_raw["thoughts_tokens"],
+            "output_tokens": df_sig_raw["output_tokens"],
+            "total_tokens": df_sig_raw["total_tokens"],
+            "processed_at": df_sig_raw["processed_at"],
+        }
+    )
+
+    # 3. Lectura y auditoría de v_macro_monthly_signals (check estricto de 0 multiplicación de filas)
+    df_joined = pd.read_sql_query("SELECT * FROM v_macro_monthly_signals", conn)
+    if len(df_joined) != len(df_monthly):
+        raise ValueError(
+            f"El LEFT JOIN multiplicó o alteró filas: v_macro_monthly={len(df_monthly)} vs "
+            f"v_macro_monthly_signals={len(df_joined)}."
+        )
+    if int(df_joined["year_month"].duplicated().sum()) != 0:
+        raise ValueError("Se detectaron meses duplicados en v_macro_monthly_signals.")
+
+    macro_months = set(df_monthly["year_month"])
+    sig_months = set(df_sig_raw["year_month"])
+    matched_months = sorted(macro_months & sig_months)
+    outside_macro_months = sorted(sig_months - macro_months)
+
+    joined_matched = int(df_joined["has_ecb_statement"].sum())
+    joined_non_null_tone = int(df_joined["tone_score"].notna().sum())
+    joined_null_tone = int(df_joined["tone_score"].isna().sum())
+
+    if joined_matched != len(matched_months) or joined_non_null_tone != len(matched_months):
+        raise ValueError(
+            f"Descuadre de cobertura en v_macro_monthly_signals: esperados={len(matched_months)}, "
+            f"has_ecb_statement={joined_matched}, tone_score_notna={joined_non_null_tone}."
+        )
+    if joined_null_tone != len(df_monthly) - len(matched_months):
+        raise ValueError("Conteo de nulos en tone_score inconsistente (posible imputación indebida).")
+
+    # Comprobación de media de tone_score sobre meses cruzados frente a la tabla de origen
+    src_matched_mean = float(
+        df_sig_raw.loc[df_sig_raw["year_month"].isin(macro_months), "tone_score"].mean()
+    )
+    joined_mean = float(df_joined["tone_score"].dropna().mean())
+    if not math.isclose(src_matched_mean, joined_mean, abs_tol=1e-9):
+        raise ValueError(
+            f"Descuadre en media de tone_score tras LEFT JOIN: origen={src_matched_mean}, vista={joined_mean}."
+        )
+
+    label_dist = df_sig_raw["tone_label"].value_counts().to_dict()
+    score_dist = df_sig_raw["tone_score"].value_counts().sort_index().to_dict()
+    avg_q_pct = float(df_sig_raw["quotes_verified_pct"].mean())
+    sum_prompt = int(df_sig_raw["prompt_tokens"].sum())
+    sum_thoughts = int(df_sig_raw["thoughts_tokens"].sum())
+    sum_output = int(df_sig_raw["output_tokens"].sum())
+    sum_total = int(df_sig_raw["total_tokens"].sum())
+
+    print("\n=== 5. AUDITORÍA DE SEÑALES BCE Y v_macro_monthly_signals (FASE 3) ===")
+    print(
+        f"  [OK] ecb_statements_signals: {total_sig} reuniones ({min_dt} a {max_dt}) | "
+        f"Duplicados meeting_date=0 | Duplicados year_month=0"
+    )
+    print(
+        f"  [OK] LEFT JOIN v_macro_monthly ({len(df_monthly)} filas) -> "
+        f"v_macro_monthly_signals ({len(df_joined)} filas): 0 filas duplicadas/multiplicadas"
+    )
+    print(
+        f"  [OK] Cobertura del cruce: {joined_matched} meses con comunicado | "
+        f"{joined_null_tone} meses sin reunión (NULL preservado, sin ceros imputados)"
+    )
+    if outside_macro_months:
+        print(
+            f"  [INFO] Comunicados posteriores al cierre macro actual ({df_monthly['year_month'].max()}): "
+            f"{outside_macro_months} (conservados íntegros en ecb_statements_signals.csv)"
+        )
+    print(
+        f"  [OK] Anti-alucinaciones: {int(df_sig_raw['quotes_verified'].sum())}/"
+        f"{int(df_sig_raw['quotes_total'].sum())} citas exactas | media quotes_verified_pct={avg_q_pct:.2f}%"
+    )
+    print(
+        f"  [OK] Tokens totales acumulados (44 reuniones): prompt={sum_prompt:,} | "
+        f"thoughts={sum_thoughts:,} | output={sum_output:,} | total={sum_total:,}"
+    )
+    print(f"  Distribución tone_label: {label_dist}")
+    print(f"  Distribución tone_score: {score_dist}")
+
+    return df_sig_export, df_joined
+
+
 def export_and_verify_csv(df: pd.DataFrame, target_path: Path) -> None:
     """
     Exporta un DataFrame en UTF-8 (sin BOM) con separador ',' y punto decimal '.',
@@ -334,11 +550,16 @@ def main() -> None:
         apply_sql_views(conn)
         df_monthly = audit_monthly_view(conn, pre_check)
         df_annual = audit_annual_view(conn, df_monthly)
+        signals_result = audit_signals_and_joined_view(conn, df_monthly)
 
-    print("\n=== 5. EXPORTACIÓN Y VERIFICACIÓN EN data/processed/ ===")
+    print("\n=== 6. EXPORTACIÓN Y VERIFICACIÓN EN data/processed/ ===")
     export_and_verify_csv(df_monthly, MONTHLY_CSV)
     export_and_verify_csv(df_annual, ANNUAL_CSV)
-    print("\nFase 2 ejecutada y auditada correctamente.")
+    if signals_result is not None:
+        df_signals, df_monthly_signals = signals_result
+        export_and_verify_csv(df_signals, SIGNALS_CSV)
+        export_and_verify_csv(df_monthly_signals, MONTHLY_SIGNALS_CSV)
+    print("\nModelado SQL y exportaciones (Fases 2 y 3) ejecutados y auditados correctamente.")
 
 
 if __name__ == "__main__":

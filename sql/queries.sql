@@ -1,11 +1,15 @@
 -- =============================================================================
--- Fase 2: Modelado macroeconómico mensual y resumen anual en SQLite
+-- Fases 2 y 3: Modelado macroeconómico mensual, resumen anual y señales del BCE
 -- =============================================================================
--- Construye 2 vistas analíticas reproducibles sobre data/radar.db:
---   1. v_macro_monthly : tabla maestra mensual unificada (INNER JOIN sin nulos
---                        en las 3 series base: DFR, HICP y Euríbor 12M).
---   2. v_macro_annual  : resumen anual con cierre explícito del último mes
---                        observado de cada año e indicador de año completo.
+-- Construye 3 vistas analíticas reproducibles sobre data/radar.db:
+--   1. v_macro_monthly         : tabla maestra mensual unificada (INNER JOIN
+--                                sin nulos en DFR, HICP y Euríbor 12M).
+--   2. v_macro_annual          : resumen anual con cierre explícito del último
+--                                mes observado e indicador de año completo.
+--   3. v_macro_monthly_signals : tabla mensual cruzada vía LEFT JOIN por
+--                                `year_month` con `ecb_statements_signals`
+--                                (preserva el 100 % de filas de v_macro_monthly
+--                                y deja NULL en meses sin reunión del BCE).
 --
 -- Notas metodológicas clave (sin cajas negras):
 --   * Frecuencia DFR: se usa `dfr_avg` (media mensual ponderada por días
@@ -23,6 +27,7 @@
 --     residuos binarios de coma flotante en SQLite y en los CSV exportados.
 -- =============================================================================
 
+DROP VIEW IF EXISTS v_macro_monthly_signals;
 DROP VIEW IF EXISTS v_macro_annual;
 DROP VIEW IF EXISTS v_macro_monthly;
 
@@ -191,3 +196,61 @@ INNER JOIN ranked_year_end AS y
     ON a.year = y.year
    AND y.rn = 1
 ORDER BY a.year;
+
+-- -----------------------------------------------------------------------------
+-- 3. Vista maestra mensual con señales de comunicados BCE: v_macro_monthly_signals
+-- Cruce LEFT JOIN por `year_month` (relación 1:0..1 garantizada por UNIQUE en
+-- ecb_statements_signals.year_month y auditada con check de 0 duplicados).
+-- Los meses sin reunión del BCE conservan NULL en las columnas de señal
+-- (nunca se imputa 0.0 porque 0.0 significa tono 'Neutral', no ausencia de dato).
+-- Equivalente en R (dplyr):
+--   v_macro_monthly |>
+--     left_join(ecb_statements_signals, by = "year_month") |>
+--     mutate(has_ecb_statement = as.integer(!is.na(meeting_date)))
+-- -----------------------------------------------------------------------------
+CREATE VIEW v_macro_monthly_signals AS
+SELECT
+    m.year_month,
+    m.month_end_date,
+    m.dfr_avg,
+    m.dfr_eop,
+    m.changes_in_month,
+    m.hicp_yoy,
+    m.euribor_12m,
+    m.real_rate_approx,
+    m.market_spread,
+    m.real_euribor_approx,
+    m.hicp_gap_to_target,
+    m.dfr_action,
+    m.monetary_stance,
+    m.dfr_chg_1m_pp,
+    m.dfr_chg_12m_pp,
+    m.hicp_chg_1m_pp,
+    m.hicp_chg_12m_pp,
+    m.euribor_chg_1m_pp,
+    m.euribor_chg_12m_pp,
+    m.dfr_avg_lag3,
+    m.dfr_avg_lag6,
+    m.dfr_avg_lag12,
+    m.euribor_lag3,
+    m.euribor_lag6,
+    m.euribor_lag12,
+    m.hicp_lag3,
+    m.hicp_lag6,
+    m.hicp_lag12,
+
+    -- Señales estructuradas del Monetary Policy Statement del BCE (Fase 3)
+    CASE WHEN s.meeting_date IS NOT NULL THEN 1 ELSE 0 END AS has_ecb_statement,
+    s.meeting_date,
+    s.word_count AS statement_word_count,
+    s.tone_score,
+    s.tone_label,
+    s.inflation_risk,
+    s.growth_risk,
+    s.credit_financing_tone,
+    s.quotes_verified_pct,
+    s.executive_summary_es
+FROM v_macro_monthly AS m
+LEFT JOIN ecb_statements_signals AS s
+    ON m.year_month = s.year_month
+ORDER BY m.year_month;
