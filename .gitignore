@@ -1,0 +1,28 @@
+# Secretos y variables de entorno
+.env
+.env.*
+!.env.example
+
+# Contexto y skills locales de Antigravity (mantener solo en local)
+ANTIGRAVITY_CONTEXTO.md
+.agents/
+
+# Entorno virtual y caché de Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Bases de datos locales generadas por script
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+# Archivos temporales de R, Excel y sistema operativo
+.Rhistory
+.RData
+.Rproj.user/
+~$*.xlsx
+.DS_Store
+Thumbs.db

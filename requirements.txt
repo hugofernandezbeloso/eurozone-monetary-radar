@@ -1,0 +1,2 @@
+# Dependencias de Python (Fase 1: ingesta y auditoría hacia SQLite)
+pandas==3.1.2
